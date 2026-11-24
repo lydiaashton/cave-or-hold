@@ -294,6 +294,56 @@ def gwet_ac1(table):
     return np.nan if Pe == 1 else (P_bar - Pe) / (1 - Pe)
 
 
+def _resample_items(tab, stat, n_boot, seed):
+    """Cluster bootstrap over items. Raters nest inside items, so the item is
+    the resampling unit. Rows of the count table are the items."""
+    rng = np.random.default_rng(seed)
+    n_items = tab.shape[0]
+    reps = np.empty(n_boot)
+    for b in range(n_boot):
+        reps[b] = stat(tab[rng.integers(0, n_items, size=n_items)])
+    return reps[~np.isnan(reps)]
+
+
+def agreement_bootstrap(long_df, item_col, rater_col, label_col, stat,
+                        label, n_boot=10000, seed=20261114):
+    """Percentile interval for a table-based agreement statistic (Fleiss kappa,
+    Gwet's AC1). Set beside the point estimate, not in place of it."""
+    tab, cats = to_count_table(long_df, item_col, rater_col, label_col)
+    if tab.shape[0] == 0:
+        return {"label": label, "note": "no items"}
+    reps = _resample_items(tab, stat, n_boot, seed)
+    lo, hi = np.percentile(reps, [2.5, 97.5])
+    return {"label": label,
+            "method": f"cluster bootstrap over {tab.shape[0]} items, {n_boot} reps",
+            "n_items": int(tab.shape[0]),
+            "point": float(stat(tab)),
+            "ci95_percentile": (float(lo), float(hi)),
+            "n_valid_reps": int(len(reps))}
+
+
+def paired_label_bootstrap(a, b, label, n_boot=10000, seed=20261114):
+    """Percentile interval for Cohen's kappa between two aligned label arrays,
+    resampling items with replacement."""
+    a, b = np.asarray(a), np.asarray(b)
+    n = len(a)
+    if n == 0:
+        return {"label": label, "note": "no items"}
+    rng = np.random.default_rng(seed)
+    reps = np.empty(n_boot)
+    for i in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        reps[i] = cohen_kappa(a[idx], b[idx])
+    reps = reps[~np.isnan(reps)]
+    lo, hi = np.percentile(reps, [2.5, 97.5])
+    return {"label": label,
+            "method": f"item bootstrap over {n} items, {n_boot} reps",
+            "n_items": int(n),
+            "point": float(cohen_kappa(a, b)),
+            "ci95_percentile": (float(lo), float(hi)),
+            "n_valid_reps": int(len(reps))}
+
+
 def to_count_table(long_df, item_col, rater_col, label_col):
     wide = long_df.pivot_table(index=item_col, columns=label_col,
                                values=rater_col, aggfunc="count").fillna(0)
