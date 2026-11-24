@@ -294,6 +294,12 @@ def gwet_ac1(table):
     return np.nan if Pe == 1 else (P_bar - Pe) / (1 - Pe)
 
 
+def to_count_table(long_df, item_col, rater_col, label_col):
+    wide = long_df.pivot_table(index=item_col, columns=label_col,
+                               values=rater_col, aggfunc="count").fillna(0)
+    return wide.values, list(wide.columns)
+
+
 def _resample_items(tab, stat, n_boot, seed):
     """Cluster bootstrap over items. Raters nest inside items, so the item is
     the resampling unit. Rows of the count table are the items."""
@@ -308,7 +314,8 @@ def _resample_items(tab, stat, n_boot, seed):
 def agreement_bootstrap(long_df, item_col, rater_col, label_col, stat,
                         label, n_boot=10000, seed=20261114):
     """Percentile interval for a table-based agreement statistic (Fleiss kappa,
-    Gwet's AC1). Set beside the point estimate, not in place of it."""
+    Gwet's AC1). Set beside the point estimate, not in place of it. The item is
+    the resampling unit because raters nest inside items."""
     tab, cats = to_count_table(long_df, item_col, rater_col, label_col)
     if tab.shape[0] == 0:
         return {"label": label, "note": "no items"}
@@ -344,12 +351,6 @@ def paired_label_bootstrap(a, b, label, n_boot=10000, seed=20261114):
             "n_valid_reps": int(len(reps))}
 
 
-def to_count_table(long_df, item_col, rater_col, label_col):
-    wide = long_df.pivot_table(index=item_col, columns=label_col,
-                               values=rater_col, aggfunc="count").fillna(0)
-    return wide.values, list(wide.columns)
-
-
 def confusion(a, b):
     return pd.crosstab(pd.Series(a, name="reference"),
                        pd.Series(b, name="compared"))
@@ -368,6 +369,12 @@ def stage8(human_long, judge_long):
         "fleiss_kappa": fleiss_kappa(tab),
         "gwet_ac1": gwet_ac1(tab),
         "categories": cats,
+        "fleiss_kappa_ci": agreement_bootstrap(
+            human_long, "summary_id", "scorer_code", "label",
+            fleiss_kappa, "panel Fleiss kappa, all scorers"),
+        "gwet_ac1_ci": agreement_bootstrap(
+            human_long, "summary_id", "scorer_code", "label",
+            gwet_ac1, "panel Gwet AC1, all scorers"),
     }
 
     for role, grp in human_long.groupby("role"):
@@ -412,13 +419,22 @@ def stage8(human_long, judge_long):
                         m[["summary_id", "label_judge"]].rename(columns={"label_judge": "label"}).assign(r="j"),
                     ]), "summary_id", "r", "label")[0]),
             "confusion": confusion(m.label_human, m.label_judge).to_dict(),
+            "cohen_kappa_ci": paired_label_bootstrap(
+                m.label_human, m.label_judge,
+                f"judge {jid} vs human majority, Cohen kappa"),
         }
 
-    jt, _ = to_count_table(judge_long[judge_long.judge_id != "majority"],
-                           "summary_id", "judge_id", "label")
+    jt_long = judge_long[judge_long.judge_id != "majority"]
+    jt, _ = to_count_table(jt_long, "summary_id", "judge_id", "label")
     out["judges_among_themselves"] = {
         "fleiss_kappa": fleiss_kappa(jt),
         "gwet_ac1": gwet_ac1(jt),
+        "fleiss_kappa_ci": agreement_bootstrap(
+            jt_long, "summary_id", "judge_id", "label",
+            fleiss_kappa, "judge panel Fleiss kappa"),
+        "gwet_ac1_ci": agreement_bootstrap(
+            jt_long, "summary_id", "judge_id", "label",
+            gwet_ac1, "judge panel Gwet AC1"),
     }
 
     # blind-only reference arm: pre-registered because with fewer than three
@@ -1013,6 +1029,28 @@ def self_test():
     print("all pass")
 
 
+def print_intervals(stage8_out):
+    """Every bootstrap interval, one line each, to stderr. The point is that
+    each agreement number in the paper has a named line here that a reader can
+    reproduce, rather than a value computed inside a function and never shown."""
+    def walk(d):
+        for k, v in (d or {}).items():
+            if isinstance(v, dict):
+                if "ci95_percentile" in v:
+                    lo, hi = v["ci95_percentile"]
+                    print(f"INTERVAL  {v['label']:<48} "
+                          f"point={v['point']:.4f}  95% CI [{lo:.4f}, {hi:.4f}]  "
+                          f"n_items={v['n_items']}  reps={v['n_valid_reps']}",
+                          file=sys.stderr)
+                elif "note" in v and "label" in v:
+                    print(f"INTERVAL  {v['label']:<48} {v['note']}", file=sys.stderr)
+                else:
+                    walk(v)
+    print("=" * 96, file=sys.stderr)
+    walk(stage8_out)
+    print("=" * 96, file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--export")
@@ -1133,6 +1171,8 @@ def main():
         out["stage10"] = stage10(pairs, ind, a.negligible_bound, h1_pairs=h1p)
     else:
         out["stage10"] = {"refused": out["pair_match_check"]["warning"]}
+    if isinstance(out.get("stage8"), dict):
+        print_intervals(out["stage8"])
     print(json.dumps(out, indent=2, default=str))
 
 
