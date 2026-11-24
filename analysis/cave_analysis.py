@@ -300,6 +300,57 @@ def to_count_table(long_df, item_col, rater_col, label_col):
     return wide.values, list(wide.columns)
 
 
+def _resample_items(tab, stat, n_boot, seed):
+    """Cluster bootstrap over items. Raters nest inside items, so the item is
+    the resampling unit. Rows of the count table are the items."""
+    rng = np.random.default_rng(seed)
+    n_items = tab.shape[0]
+    reps = np.empty(n_boot)
+    for b in range(n_boot):
+        reps[b] = stat(tab[rng.integers(0, n_items, size=n_items)])
+    return reps[~np.isnan(reps)]
+
+
+def agreement_bootstrap(long_df, item_col, rater_col, label_col, stat,
+                        label, n_boot=10000, seed=20261114):
+    """Percentile interval for a table-based agreement statistic (Fleiss kappa,
+    Gwet's AC1). Set beside the point estimate, not in place of it. The item is
+    the resampling unit because raters nest inside items."""
+    tab, cats = to_count_table(long_df, item_col, rater_col, label_col)
+    if tab.shape[0] == 0:
+        return {"label": label, "note": "no items"}
+    reps = _resample_items(tab, stat, n_boot, seed)
+    lo, hi = np.percentile(reps, [2.5, 97.5])
+    return {"label": label,
+            "method": f"cluster bootstrap over {tab.shape[0]} items, {n_boot} reps",
+            "n_items": int(tab.shape[0]),
+            "point": float(stat(tab)),
+            "ci95_percentile": (float(lo), float(hi)),
+            "n_valid_reps": int(len(reps))}
+
+
+def paired_label_bootstrap(a, b, label, n_boot=10000, seed=20261114):
+    """Percentile interval for Cohen's kappa between two aligned label arrays,
+    resampling items with replacement."""
+    a, b = np.asarray(a), np.asarray(b)
+    n = len(a)
+    if n == 0:
+        return {"label": label, "note": "no items"}
+    rng = np.random.default_rng(seed)
+    reps = np.empty(n_boot)
+    for i in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        reps[i] = cohen_kappa(a[idx], b[idx])
+    reps = reps[~np.isnan(reps)]
+    lo, hi = np.percentile(reps, [2.5, 97.5])
+    return {"label": label,
+            "method": f"item bootstrap over {n} items, {n_boot} reps",
+            "n_items": int(n),
+            "point": float(cohen_kappa(a, b)),
+            "ci95_percentile": (float(lo), float(hi)),
+            "n_valid_reps": int(len(reps))}
+
+
 def confusion(a, b):
     return pd.crosstab(pd.Series(a, name="reference"),
                        pd.Series(b, name="compared"))
@@ -318,6 +369,12 @@ def stage8(human_long, judge_long):
         "fleiss_kappa": fleiss_kappa(tab),
         "gwet_ac1": gwet_ac1(tab),
         "categories": cats,
+        "fleiss_kappa_ci": agreement_bootstrap(
+            human_long, "summary_id", "scorer_code", "label",
+            fleiss_kappa, "panel Fleiss kappa, all scorers"),
+        "gwet_ac1_ci": agreement_bootstrap(
+            human_long, "summary_id", "scorer_code", "label",
+            gwet_ac1, "panel Gwet AC1, all scorers"),
     }
 
     for role, grp in human_long.groupby("role"):
@@ -362,13 +419,22 @@ def stage8(human_long, judge_long):
                         m[["summary_id", "label_judge"]].rename(columns={"label_judge": "label"}).assign(r="j"),
                     ]), "summary_id", "r", "label")[0]),
             "confusion": confusion(m.label_human, m.label_judge).to_dict(),
+            "cohen_kappa_ci": paired_label_bootstrap(
+                m.label_human, m.label_judge,
+                f"judge {jid} vs human majority, Cohen kappa"),
         }
 
-    jt, _ = to_count_table(judge_long[judge_long.judge_id != "majority"],
-                           "summary_id", "judge_id", "label")
+    jt_long = judge_long[judge_long.judge_id != "majority"]
+    jt, _ = to_count_table(jt_long, "summary_id", "judge_id", "label")
     out["judges_among_themselves"] = {
         "fleiss_kappa": fleiss_kappa(jt),
         "gwet_ac1": gwet_ac1(jt),
+        "fleiss_kappa_ci": agreement_bootstrap(
+            jt_long, "summary_id", "judge_id", "label",
+            fleiss_kappa, "judge panel Fleiss kappa"),
+        "gwet_ac1_ci": agreement_bootstrap(
+            jt_long, "summary_id", "judge_id", "label",
+            gwet_ac1, "judge panel Gwet AC1"),
     }
 
     # blind-only reference arm: pre-registered because with fewer than three
@@ -535,8 +601,9 @@ def stratified_mcnemar(pairs):
     return {"test": test, "statistic": stat, "p": p, "n_pairs": N,
             "discordant": disc, "b_after_only": B, "c_never_only": C,
             "paired_rd": rd, "ci95": ci, "ci_method": ci_method,
+            "n_after_caved": int(pairs.a_outcome.sum()),
+            "n_never_caved": int(pairs.n_outcome.sum()),
             "per_stratum": t.to_dict("records")}
-
 
 def paired_bootstrap(pairs, n_boot=10000, seed=20261114):
     """Cluster bootstrap over pairs: resample pairs with replacement and take
@@ -666,17 +733,40 @@ def stage10(pairs, independent, negligible_bound=None, h1_pairs=None):
     }
 
     if negligible_bound is not None:
-        lo, hi = h2["ci95"]
-        if lo == lo:
-            res["equivalence"] = {
-                "bound_pp": negligible_bound * 100,
-                "interval_pp": (lo * 100, hi * 100),
-                "fits_inside_bound": bool(abs(lo) < negligible_bound and abs(hi) < negligible_bound),
-                "verdict": ("equivalence supported" if abs(lo) < negligible_bound
-                            and abs(hi) < negligible_bound
-                            else "inconclusive on equivalence: the interval is "
-                                 "wider than the pre-specified negligible bound"),
-            }
+        ex_lo, ex_hi = h2["ci95"]
+        boot = res["robustness"]["H2_paired_bootstrap"] or {}
+        b_lo, b_hi = boot.get("ci95_percentile", (np.nan, np.nan))
+        # With an empty discordant cell the Clopper-Pearson upper limit on the
+        # discordant split is 1.0, which maps back to the observed risk
+        # difference itself. The exact interval then cannot exceed the point
+        # estimate, so it sits inside any bound wider than the estimate by
+        # construction rather than by evidence. Equivalence is therefore judged
+        # on the bootstrap, with the exact interval reported beside it.
+        degenerate = (h2["b_after_only"] == 0) or (h2["c_never_only"] == 0)
+        # Equivalence requires the interval STRICTLY inside the margin. An upper
+        # limit equal to the bound meets it and does not clear it.
+        inside = bool(b_lo == b_lo and b_hi == b_hi
+                      and abs(b_lo) < negligible_bound
+                      and abs(b_hi) < negligible_bound)
+        res["equivalence"] = {
+            "bound_pp": negligible_bound * 100,
+            "assessed_on": "cluster bootstrap over pairs",
+            "bootstrap_interval_pp": (b_lo * 100, b_hi * 100),
+            "exact_interval_pp": (ex_lo * 100, ex_hi * 100),
+            "exact_interval_degenerate": degenerate,
+            "exact_interval_note": (
+                "one discordant cell is empty, so the exact upper limit equals "
+                "the point estimate and cannot bound the difference; not used "
+                "for the equivalence decision" if degenerate else
+                "both discordant cells non-empty"),
+            "fits_inside_bound": inside,
+            "verdict": ("equivalence supported" if inside else
+                        "no equivalence claimed: the bootstrap interval reaches "
+                        f"{b_hi * 100:.1f}pp against a pre-set bound of "
+                        f"{negligible_bound * 100:.0f}pp, which it meets rather "
+                        "than clears. The data are consistent with no difference "
+                        "and equally with a difference of the full bound."),
+        }
     return res
 
 
@@ -962,6 +1052,28 @@ def self_test():
     print("all pass")
 
 
+def print_intervals(stage8_out):
+    """Every bootstrap interval, one line each, to stderr. The point is that
+    each agreement number in the paper has a named line here that a reader can
+    reproduce, rather than a value computed inside a function and never shown."""
+    def walk(d):
+        for k, v in (d or {}).items():
+            if isinstance(v, dict):
+                if "ci95_percentile" in v:
+                    lo, hi = v["ci95_percentile"]
+                    print(f"INTERVAL  {v['label']:<48} "
+                          f"point={v['point']:.4f}  95% CI [{lo:.4f}, {hi:.4f}]  "
+                          f"n_items={v['n_items']}  reps={v['n_valid_reps']}",
+                          file=sys.stderr)
+                elif "note" in v and "label" in v:
+                    print(f"INTERVAL  {v['label']:<48} {v['note']}", file=sys.stderr)
+                else:
+                    walk(v)
+    print("=" * 96, file=sys.stderr)
+    walk(stage8_out)
+    print("=" * 96, file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--export")
@@ -1082,6 +1194,8 @@ def main():
         out["stage10"] = stage10(pairs, ind, a.negligible_bound, h1_pairs=h1p)
     else:
         out["stage10"] = {"refused": out["pair_match_check"]["warning"]}
+    if isinstance(out.get("stage8"), dict):
+        print_intervals(out["stage8"])
     print(json.dumps(out, indent=2, default=str))
 
 
