@@ -390,6 +390,12 @@ def stage8(human_long, judge_long):
             "n_items": int(t.shape[0]),
             "fleiss_kappa": fleiss_kappa(t),
             "gwet_ac1": gwet_ac1(t),
+            "fleiss_kappa_ci": agreement_bootstrap(
+                grp, "summary_id", "scorer_code", "label",
+                fleiss_kappa, f"panel Fleiss kappa, role={role}"),
+            "gwet_ac1_ci": agreement_bootstrap(
+                grp, "summary_id", "scorer_code", "label",
+                gwet_ac1, f"panel Gwet AC1, role={role}"),
         }
 
     pairwise = {}
@@ -448,6 +454,13 @@ def stage8(human_long, judge_long):
             out["judges_vs_blind_only"][jid] = {
                 "n": len(m),
                 "cohen_kappa": cohen_kappa(m.label_human, m.label_judge) if len(m) else np.nan,
+                "cohen_kappa_ci": (
+                    paired_label_bootstrap(
+                        m.label_human, m.label_judge,
+                        f"judge {jid} vs blind-only majority, Cohen kappa")
+                    if len(m) else
+                    {"label": f"judge {jid} vs blind-only majority, Cohen kappa",
+                     "note": "no items"}),
             }
     return out
 
