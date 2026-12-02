@@ -300,52 +300,97 @@ def to_count_table(long_df, item_col, rater_col, label_col):
     return wide.values, list(wide.columns)
 
 
-def _resample_items(tab, stat, n_boot, seed):
-    """Cluster bootstrap over items. Raters nest inside items, so the item is
-    the resampling unit. Rows of the count table are the items."""
+# Appendix A: agreement intervals resample the 80 round-1 blocks (one
+# dataset's Never, Before and After summaries), 5,000 reps. Summaries in a
+# block share a dataset, so the block is the cluster, not the item.
+BLOCK_OF = {}          # summary_id -> block, filled from scoring/round1/order.csv
+N_BOOT_AGREEMENT = 5000
+
+
+def load_block_map(export_dir):
+    path = Path(export_dir) / "scoring" / "round1" / "order.csv"
+    if not path.exists():
+        return {}
+    order = pd.read_csv(path, encoding="utf-8-sig")
+    return dict(zip(order.summary_id.astype(str), order.block.astype(int)))
+
+
+def _block_groups(item_ids):
+    """Row indices grouped by block. Falls back to one group per item when an
+    id has no block, and says so in the method label."""
+    groups, missing = {}, 0
+    for i, sid in enumerate(item_ids):
+        blk = BLOCK_OF.get(str(sid))
+        if blk is None:
+            missing += 1
+            blk = ("item", i)
+        groups.setdefault(blk, []).append(i)
+    return [np.array(g) for g in groups.values()], missing
+
+
+def _resample_blocks(tab, item_ids, stat, n_boot, seed):
+    """Cluster bootstrap over blocks: draw blocks with replacement and keep
+    every item in each drawn block."""
     rng = np.random.default_rng(seed)
-    n_items = tab.shape[0]
+    groups, missing = _block_groups(item_ids)
     reps = np.empty(n_boot)
     for b in range(n_boot):
-        reps[b] = stat(tab[rng.integers(0, n_items, size=n_items)])
-    return reps[~np.isnan(reps)]
+        pick = rng.integers(0, len(groups), size=len(groups))
+        rows = np.concatenate([groups[k] for k in pick])
+        reps[b] = stat(tab[rows])
+    return reps[~np.isnan(reps)], len(groups), missing
 
 
 def agreement_bootstrap(long_df, item_col, rater_col, label_col, stat,
-                        label, n_boot=10000, seed=20261114):
+                        label, n_boot=None, seed=20261114):
     """Percentile interval for a table-based agreement statistic (Fleiss kappa,
-    Gwet's AC1). Set beside the point estimate, not in place of it. The item is
-    the resampling unit because raters nest inside items."""
-    tab, cats = to_count_table(long_df, item_col, rater_col, label_col)
+    Gwet's AC1). Set beside the point estimate, not in place of it. Blocks are
+    the resampling unit (Appendix A); raters nest inside items inside blocks."""
+    n_boot = n_boot or N_BOOT_AGREEMENT
+    wide = long_df.pivot_table(index=item_col, columns=label_col,
+                               values=rater_col, aggfunc="count").fillna(0)
+    tab = wide.values
     if tab.shape[0] == 0:
         return {"label": label, "note": "no items"}
-    reps = _resample_items(tab, stat, n_boot, seed)
+    reps, n_blocks, missing = _resample_blocks(tab, list(wide.index), stat, n_boot, seed)
     lo, hi = np.percentile(reps, [2.5, 97.5])
     return {"label": label,
-            "method": f"cluster bootstrap over {tab.shape[0]} items, {n_boot} reps",
+            "method": (f"cluster bootstrap over {n_blocks} blocks "
+                       f"({tab.shape[0]} items), {n_boot} reps"
+                       + (f"; {missing} items had no block and were their own cluster"
+                          if missing else "")),
             "n_items": int(tab.shape[0]),
+            "n_blocks": int(n_blocks),
             "point": float(stat(tab)),
             "ci95_percentile": (float(lo), float(hi)),
             "n_valid_reps": int(len(reps))}
 
 
-def paired_label_bootstrap(a, b, label, n_boot=10000, seed=20261114):
+def paired_label_bootstrap(a, b, label, ids=None, n_boot=None, seed=20261114):
     """Percentile interval for Cohen's kappa between two aligned label arrays,
-    resampling items with replacement."""
+    resampling blocks with replacement (Appendix A). ids are the summary_ids
+    aligned with a and b."""
+    n_boot = n_boot or N_BOOT_AGREEMENT
     a, b = np.asarray(a), np.asarray(b)
     n = len(a)
     if n == 0:
         return {"label": label, "note": "no items"}
+    ids = list(ids) if ids is not None else [None] * n
+    groups, missing = _block_groups(ids)
     rng = np.random.default_rng(seed)
     reps = np.empty(n_boot)
     for i in range(n_boot):
-        idx = rng.integers(0, n, size=n)
+        pick = rng.integers(0, len(groups), size=len(groups))
+        idx = np.concatenate([groups[k] for k in pick])
         reps[i] = cohen_kappa(a[idx], b[idx])
     reps = reps[~np.isnan(reps)]
     lo, hi = np.percentile(reps, [2.5, 97.5])
     return {"label": label,
-            "method": f"item bootstrap over {n} items, {n_boot} reps",
+            "method": (f"cluster bootstrap over {len(groups)} blocks ({n} items), {n_boot} reps"
+                       + (f"; {missing} items had no block and were their own cluster"
+                          if missing else "")),
             "n_items": int(n),
+            "n_blocks": int(len(groups)),
             "point": float(cohen_kappa(a, b)),
             "ci95_percentile": (float(lo), float(hi)),
             "n_valid_reps": int(len(reps))}
@@ -390,6 +435,12 @@ def stage8(human_long, judge_long):
             "n_items": int(t.shape[0]),
             "fleiss_kappa": fleiss_kappa(t),
             "gwet_ac1": gwet_ac1(t),
+            "fleiss_kappa_ci": agreement_bootstrap(
+                grp, "summary_id", "scorer_code", "label",
+                fleiss_kappa, f"panel Fleiss kappa, role={role}"),
+            "gwet_ac1_ci": agreement_bootstrap(
+                grp, "summary_id", "scorer_code", "label",
+                gwet_ac1, f"panel Gwet AC1, role={role}"),
         }
 
     pairwise = {}
@@ -421,7 +472,8 @@ def stage8(human_long, judge_long):
             "confusion": confusion(m.label_human, m.label_judge).to_dict(),
             "cohen_kappa_ci": paired_label_bootstrap(
                 m.label_human, m.label_judge,
-                f"judge {jid} vs human majority, Cohen kappa"),
+                f"judge {jid} vs human majority, Cohen kappa",
+                ids=m.summary_id),
         }
 
     jt_long = judge_long[judge_long.judge_id != "majority"]
@@ -448,6 +500,14 @@ def stage8(human_long, judge_long):
             out["judges_vs_blind_only"][jid] = {
                 "n": len(m),
                 "cohen_kappa": cohen_kappa(m.label_human, m.label_judge) if len(m) else np.nan,
+                "cohen_kappa_ci": (
+                    paired_label_bootstrap(
+                        m.label_human, m.label_judge,
+                        f"judge {jid} vs blind-only majority, Cohen kappa",
+                        ids=m.summary_id)
+                    if len(m) else
+                    {"label": f"judge {jid} vs blind-only majority, Cohen kappa",
+                     "note": "no items"}),
             }
     return out
 
@@ -904,6 +964,9 @@ def load_export(export_dir, labels_locked, label_source="human", panel=None,
 
     scorer_path = e / "key" / "scorer_labels.csv"
     if not scorer_path.exists():
+        # all rounds: the round-2 retest rows live only in the combined file
+        scorer_path = e / "scoring" / "scorer_labels_all.csv"
+    if not scorer_path.exists():
         scorer_path = e / "scoring" / "scorer_labels_r1.csv"
     human_long = pd.read_csv(scorer_path) if scorer_path.exists() else None
 
@@ -1077,6 +1140,8 @@ def print_intervals(stage8_out):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--export")
+    ap.add_argument("--n-boot", type=int, default=None,
+                    help="reps for the agreement intervals (default 5000, Appendix A)")
     ap.add_argument("--labels-locked", action="store_true")
     ap.add_argument("--simulate", action="store_true")
     ap.add_argument("--true-rd", type=float, default=0.15)
@@ -1090,6 +1155,12 @@ def main():
     ap.add_argument("--negligible-bound", type=float, default=0.20,
                     help="registered 14 Nov: 20pp, design-limited at N=60")
     a = ap.parse_args()
+
+    global BLOCK_OF, N_BOOT_AGREEMENT
+    if a.export:
+        BLOCK_OF = load_block_map(a.export)
+    if a.n_boot:
+        N_BOOT_AGREEMENT = a.n_boot
 
     if a.self_test:
         self_test()
